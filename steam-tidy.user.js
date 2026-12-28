@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 整理助手
 // @namespace    https://github.com/oXnMe
-// @version      1.0.0
+// @version      1.0.1
 // @description  Steam 原生风格整理工具箱：按发行商/开发商批量忽略；批量取消愿望单、游戏关注、鉴赏家/创作者关注并退出群组；支持 Givee / GamesForFarm 任务自动补做、存档保护与到期清理
 // @author       oXnMe
 // @license      MIT
@@ -98,7 +98,13 @@
     const CREATOR_LINK = /store\.steampowered\.com\/(?:developer|publisher|dev|pub)\/([^/?#"'<>\s]+)/i;
     const GROUP_LINK = /steamcommunity\.com\/(?:groups\/([^/?#"'\s]+)|gid\/(\d+))/i;
     const CREATOR_TYPES = ['creator', 'developer', 'publisher'];
-    const CREATOR_ACTION_RE = /(?:关注|follow).{0,14}(?:开发商|发行商|创作者|开发者|发行者|developer|publisher|creator)|(?:开发商|发行商|创作者|开发者|发行者|developer|publisher|creator).{0,14}(?:关注|follow)/i;
+    const CREATOR_ACTION_RE = /(?:关注|follow|подпи[сш][а-яё]*).{0,16}(?:开发商|发行商|创作者|开发者|发行者|developer|publisher|creator|разработчик[а-яё]*|издател[а-яё]*)|(?:开发商|发行商|创作者|开发者|发行者|developer|publisher|creator|разработчик[а-яё]*|издател[а-яё]*).{0,16}(?:关注|follow|подпи[сш][а-яё]*)/i;
+    const WISHLIST_RE = /愿望单|wishlist|список\s*желаем|в\s*желаем|вишлист|желаемое/i;
+    const FOLLOW_WORD_RE = /关注|\bfollow\b|подпи[сш]|отслежив/i;
+    const FOLLOW_GAME_RE = /关注\s*steam\s*游戏|关注游戏|followgame|follow\s+(?:this\s+)?(?:steam\s+)?game\b|подпи[сш][а-яё]*\s+на\s+игр/i;
+    const CURATOR_RE = /鉴赏家|curator|куратор/i;
+    const GROUP_RE = /steam\s*组|加入.*群组|join\s+.*group|steam\s*group|вступ[а-яё]*\s+в\s+групп|групп[а-яё]*\s+steam/i;
+    const NON_ACTION_APP_RE = /playtime|play\s+.*(?:min|hour)|游玩|时长|试玩|评测|review|announcement|公告|forum|论坛|workshop|创意工坊|paid\s+games|level|等级|минут|час|играй|уров|обзор|демо|объявлен/i;
 
     // --- 工具函数 ---
     let ui = null;
@@ -1123,20 +1129,33 @@
         return t.type + '|' + t.id;
     }
 
-    function taskActionOf(text, dataType) {
+    function taskActionsOf(text, dataType, href) {
         const dt = String(dataType || '').toLowerCase();
-        if (dt === 'steam.game.wishlist') return 'wishlist';
-        if (dt === 'steam.game.follow') return 'follow';
-        if (dt === 'steam.group.join') return 'group';
-        if (/curator/.test(dt)) return 'curator';
-        if (/developer|publisher|creator/.test(dt)) return 'creator';
         const t = ht(String(text || '')).toLowerCase();
-        if (/愿望单|wishlist/.test(t)) return 'wishlist';
-        if (/鉴赏家|curator/.test(t)) return 'curator';
-        if (CREATOR_ACTION_RE.test(t)) return 'creator';
-        if (/steam\s*组|加入.*群组|join\s+.*group|steam\s*group/.test(t)) return 'group';
-        if (/关注\s*steam\s*游戏|关注游戏|followgame|follow\s+(?:this\s+)?game\b/.test(t)) return 'follow';
-        return '';
+        const url = String(href || '');
+
+        if (dt === 'steam.group.join' || dt === 'group' || dt === 'steam_group') return ['group'];
+        if (/curator/.test(dt)) return ['curator'];
+        if (/developer|publisher|creator/.test(dt)) return ['creator'];
+        if (CURATOR_RE.test(t)) return ['curator'];
+        if (CREATOR_ACTION_RE.test(t)) return ['creator'];
+        if (GROUP_RE.test(t)) return ['group'];
+
+        const hasWish = dt === 'steam.game.wishlist' || /wishlist/.test(dt) || WISHLIST_RE.test(t);
+        const hasFollowDt = dt === 'steam.game.follow' || /(?:^|[._-])follow(?:$|[._-])/.test(dt);
+        const hasFollowText = FOLLOW_GAME_RE.test(t) || ((hasWish || APP_LINK.test(url)) && FOLLOW_WORD_RE.test(t));
+        const appActs = [];
+        if (hasWish) appActs.push('wishlist');
+        if (hasFollowDt || hasFollowText) appActs.push('follow');
+        if (appActs.length) return appActs;
+
+        if (CURATOR_LINK.test(url)) return ['curator'];
+        if (CREATOR_LINK.test(url)) return ['creator'];
+        if (GROUP_LINK.test(url)) return ['group'];
+        if (APP_LINK.test(url) && !NON_ACTION_APP_RE.test(t) && !/playtime|demo|review|forum|workshop/.test(dt)) {
+            return ['wishlist'];
+        }
+        return [];
     }
 
     function maskedLink(href) {
@@ -1147,10 +1166,14 @@
         return /youtube\.com|youtu\.be|t\.me|telegram|discord(?:\.gg|\.com)|vk\.com|twitter\.com|x\.com/i.test(href || '');
     }
 
-    function targetFromSteamUrl(url, action) {
+    function targetFromSteamUrl(url, actions) {
         const s = String(url || '');
+        const acts = Array.isArray(actions) ? actions : (actions ? [actions] : []);
         let m = s.match(APP_LINK);
-        if (m) return { type: 'app', id: m[1], actions: [action === 'follow' ? 'follow' : 'wishlist'], origin: 'task' };
+        if (m) {
+            const appActs = uniq(acts.filter((a) => a === 'wishlist' || a === 'follow'));
+            return { type: 'app', id: m[1], actions: appActs.length ? appActs : ['wishlist'], origin: 'task' };
+        }
         m = s.match(CURATOR_LINK);
         if (m) return { type: 'curator', id: m[1], origin: 'task' };
         m = s.match(CREATOR_LINK);
@@ -1160,26 +1183,28 @@
         return null;
     }
 
-    function targetFromTask(action, text, href, attrs) {
-        if (!action) return null;
-        const direct = targetFromSteamUrl(href, action);
+    function targetFromTask(actions, text, href, attrs) {
+        const acts = Array.isArray(actions) ? actions : (actions ? [actions] : []);
+        if (!acts.length) return null;
+        const direct = targetFromSteamUrl(href, acts);
         if (direct) return direct;
 
         const attrStr = String(attrs || '');
-        if (action === 'wishlist' || action === 'follow') {
+        const appActs = uniq(acts.filter((a) => a === 'wishlist' || a === 'follow'));
+        if (appActs.length) {
             const m = attrStr.match(/data-steam-wishlist-appid=["'](\d+)["']/i);
-            if (m) return { type: 'app', id: m[1], actions: [action], origin: 'task' };
+            if (m) return { type: 'app', id: m[1], actions: appActs, origin: 'task' };
         }
         const da = attrStr.match(/data-action=["']([A-Za-z0-9+/=]+)["']/i);
         if (da) {
             try {
                 const decoded = atob(da[1]);
-                const fromData = targetFromSteamUrl(decoded, action);
+                const fromData = targetFromSteamUrl(decoded, acts);
                 if (fromData) return fromData;
             } catch (e) {}
         }
-        if (maskedLink(href)) return { masked: true, action: action };
-        return { redirect: href, action: action };
+        if (maskedLink(href)) return { masked: true, actions: acts };
+        return { redirect: href, actions: acts };
     }
 
     function parseTaskPage(html, url, now) {
@@ -1202,16 +1227,16 @@
         const collect = (text, rawHref, attrs, dataType) => {
             const href = ht(rawHref || '').trim();
             if (foreignLink(href)) return;
-            const action = taskActionOf(text, dataType);
-            if (!action) return;
+            const actions = taskActionsOf(text, dataType, href);
+            if (!actions.length) return;
             total++;
-            const t = targetFromTask(action, text, href, attrs);
+            const t = targetFromTask(actions, text, href, attrs);
             if (!t) return;
             if (t.masked) { masked++; return; }
             if (t.redirect) {
                 try {
                     const absUrl = new URL(t.redirect, url).href;
-                    pendingRedirects.push({ action: t.action, text: text, href: absUrl, attrs: attrs });
+                    pendingRedirects.push({ actions: t.actions, text: text, href: absUrl, attrs: attrs });
                 } catch (e) {
                     masked++;
                 }
@@ -1229,8 +1254,9 @@
                 const a = label[1].match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
                 const href = a ? ((a[1].match(/\bhref=["']([^"']*)["']/i) || [])[1] || '') : '';
                 const plain = label[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                const text = a ? ht(a[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : plain;
                 const dataType = (seg.match(/\bdata-type=["']([^"']+)["']/i) || [])[1] || '';
-                collect(a ? ht(a[2]) : plain, href, trAttrs + ' ' + seg, dataType);
+                collect(text, href, trAttrs + ' ' + seg, dataType);
             }
         } else {
             html.split(/<div\s+class="game__content-tasks__task[^"]*"/i).slice(1).forEach((part) => {
@@ -1239,7 +1265,10 @@
                 const a = seg.match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
                 if (!a) return;
                 const href = (a[1].match(/\bhref=["']([^"']*)["']/i) || [])[1] || '';
-                collect(ht(a[2]), href, attrs + ' ' + seg.slice(0, 1200), '');
+                const text = ht(a[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+                const rawType = (attrs.match(/\bdata-type=["']([^"']+)["']/i) || [])[1] || '';
+                const dataType = /^none$/i.test(rawType) ? '' : rawType;
+                collect(text, href, attrs + ' ' + seg.slice(0, 1200), dataType);
             });
         }
 
@@ -5704,7 +5733,7 @@
                         taskMsg('正在解析跳转链接 ' + (rIdx + 1) + '/' + parsed.pendingRedirects.length + '...', '');
                         const realUrl = await resolveTaskRedirect(item.href);
                         if (realUrl && foreignLink(realUrl)) continue;
-                        const target = realUrl ? targetFromSteamUrl(realUrl, item.action) : null;
+                        const target = realUrl ? targetFromSteamUrl(realUrl, item.actions) : null;
                         if (target) resolvedList.push(target);
                         else parsed.masked++;
                         if (rIdx + 1 < parsed.pendingRedirects.length) await sleep(120);
