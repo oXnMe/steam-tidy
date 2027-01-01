@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 整理助手
 // @namespace    https://github.com/oXnMe
-// @version      1.1.0
+// @version      1.1.1
 // @description  Steam 原生风格整理工具箱：按发行商/开发商批量忽略；批量取消愿望单、游戏关注、鉴赏家/创作者关注并退出群组；支持 Givee / GamesForFarm 任务自动补做、愿望单归类、ASF Demo 挂时长与移出库、存档保护及到期清理
 // @author       oXnMe
 // @license      MIT
@@ -1276,14 +1276,18 @@
         const site = taskSiteOf(url);
         if (!site || !html) return null;
         const stamp = Number.isFinite(now) ? now : Date.now();
+        const deadline = html.match(/<time[^>]*\bdata-deadline=["'](\d+)["']/i);
         const countdown = html.match(/data-timeleft=["'](\d+)["']/i);
         let kind = site === 'givee' ? 'instant' : 'normal';
-        if (site === 'givee' && (countdown || /确定参加/.test(html))) kind = 'giveaway';
+        if (site === 'givee' && (deadline || countdown || /确定参加/.test(html))) kind = 'giveaway';
         if (site === 'gamesforfarm' && (countdown || /抽奖|raffle/i.test(html) && !/Keep tasks completed/i.test(html))) {
             kind = 'needsAnalysis';
         }
-        const drawAt = (kind === 'giveaway' && countdown)
-            ? toLocalIso(stamp + Number(countdown[1]) * 1000) : '';
+        let drawAt = '';
+        if (kind === 'giveaway') {
+            if (deadline) drawAt = toLocalIso(Number(deadline[1]) * 1000);
+            else if (countdown) drawAt = toLocalIso(stamp + Number(countdown[1]) * 1000);
+        }
 
         const found = [];
         const pendingRedirects = [];
@@ -1313,17 +1317,32 @@
         };
 
         if (site === 'givee') {
-            for (const row of html.matchAll(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi)) {
-                const trAttrs = row[1] || '';
-                const seg = row[2] || '';
-                const label = seg.match(/<td[^>]*class=["'][^"']*\bevent-action-label\b[^"']*["'][^>]*>([\s\S]*?)<\/td>/i);
-                if (!label) continue;
-                const a = label[1].match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
-                const href = a ? ((a[1].match(/\bhref=["']([^"']*)["']/i) || [])[1] || '') : '';
-                const plain = label[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-                const text = a ? ht(a[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : plain;
-                const dataType = (seg.match(/\bdata-type=["']([^"']+)["']/i) || [])[1] || '';
-                collect(text, href, trAttrs + ' ' + seg, dataType);
+            const newRows = Array.from(html.matchAll(/<li\b([^>]*\bdata-task\b[^>]*)>([\s\S]*?)<\/li>/gi));
+            if (newRows.length) {
+                for (const row of newRows) {
+                    const liAttrs = row[1] || '';
+                    const seg = row[2] || '';
+                    const label = seg.match(/<div[^>]*class=["'][^"']*\btask-label\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+                    if (!label) continue;
+                    const a = label[1].match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
+                    const href = a ? ((a[1].match(/\bhref=["']([^"']*)["']/i) || [])[1] || '') : '';
+                    const plain = label[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    const text = a ? ht(a[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : plain;
+                    collect(text, href, liAttrs + ' ' + seg, '');
+                }
+            } else {
+                for (const row of html.matchAll(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi)) {
+                    const trAttrs = row[1] || '';
+                    const seg = row[2] || '';
+                    const label = seg.match(/<td[^>]*class=["'][^"']*\bevent-action-label\b[^"']*["'][^>]*>([\s\S]*?)<\/td>/i);
+                    if (!label) continue;
+                    const a = label[1].match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
+                    const href = a ? ((a[1].match(/\bhref=["']([^"']*)["']/i) || [])[1] || '') : '';
+                    const plain = label[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    const text = a ? ht(a[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : plain;
+                    const dataType = (seg.match(/\bdata-type=["']([^"']+)["']/i) || [])[1] || '';
+                    collect(text, href, trAttrs + ' ' + seg, dataType);
+                }
             }
         } else {
             html.split(/<div\s+class="game__content-tasks__task[^"]*"/i).slice(1).forEach((part) => {
@@ -1339,8 +1358,12 @@
             });
         }
 
+        const giveeDone = /registerkey\?key=/i.test(html)
+            || /<input(?![^>]*\bid=["']dialog-event-share-url["'])[^>]*\sreadonly\b/i.test(html);
+        const giveeSubmitDisabled = /id=["']submitEventActions["'][^>]*\bdisabled\b/i.test(html)
+            || /<button[^>]*\bclass=["'][^"']*\bclaim-button\b[^"']*["'][^>]*\bdisabled\b/i.test(html);
         const done = site === 'givee'
-            ? (/registerkey\?key=|<input[^>]*readonly/.test(html) && !/id="submitEventActions"[^>]*disabled/.test(html))
+            ? (giveeDone && !giveeSubmitDisabled)
             : (/\.js-get-key/.test(html) && !/js-get-key[^"]*inactive/.test(html)
                 && !/game__content-tasks__task\s+"/.test(html));
         return {
@@ -2761,6 +2784,16 @@
     border-bottom-color: var(--stk-blue);
 }
 .spi-tab.on svg { color: var(--stk-blue); }
+#spi-tab-settings { margin-left: auto; }
+#stk-ignore-filter { margin-top: 8px; }
+#stk-clean-filter { margin: 0; }
+#stk-task-res-filter { margin: 0 0 6px; }
+.stk-col-target { width: 92px; }
+.stk-col-type { width: 94px; }
+.stk-wish-lab { min-height: 20px; font-weight: 500; }
+.stk-wish-ctrl { display: inline-flex; align-items: center; gap: 6px; }
+#stk-wish-cat { width: 104px; }
+.spi-item .n.dim { color: var(--stk-text-dim); }
 .stk-tab-num {
     display: none;
     min-width: 17px;
@@ -3872,9 +3905,22 @@
         host.id = 'steam-cleaner-host';
         const shadow = host.attachShadow({ mode: 'open' });
 
-        const style = document.createElement('style');
-        style.textContent = CSS;
-        shadow.appendChild(style);
+        let styled = false;
+        if (typeof CSSStyleSheet === 'function'
+            && typeof CSSStyleSheet.prototype.replaceSync === 'function'
+            && 'adoptedStyleSheets' in shadow) {
+            try {
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync(CSS);
+                shadow.adoptedStyleSheets = [sheet];
+                styled = sheet.cssRules.length > 0;
+            } catch (_) {}
+        }
+        if (!styled) {
+            const style = document.createElement('style');
+            style.textContent = CSS;
+            shadow.appendChild(style);
+        }
 
         const fab = document.createElement('button');
         fab.id = 'steam-toggle-panel-btn';
@@ -3930,7 +3976,7 @@
         <button class="spi-tab" id="spi-tab-task" type="button" role="tab" data-act="tab" data-tab="task" aria-selected="false" aria-controls="spi-view-task">
             ${ICONS.task}<span>任务管理</span><span class="stk-tab-num due" id="stk-tnum-task"></span>
         </button>
-        <button class="spi-tab" id="spi-tab-settings" type="button" role="tab" data-act="tab" data-tab="settings" aria-selected="false" aria-controls="spi-view-settings" style="margin-left:auto">
+        <button class="spi-tab" id="spi-tab-settings" type="button" role="tab" data-act="tab" data-tab="settings" aria-selected="false" aria-controls="spi-view-settings">
             ${ICONS.settings}<span>设置</span>
         </button>
     </div>
@@ -3956,7 +4002,7 @@
                         <button class="spi-btn danger" data-act="stop" type="button" hidden>停止</button>
                         <span class="grow"></span>
                     </div>
-                    <div class="spi-filter" id="stk-ignore-filter" style="margin-top:8px" role="group" aria-label="扫描结果筛选">
+                    <div class="spi-filter" id="stk-ignore-filter" role="group" aria-label="扫描结果筛选">
                         <button type="button" class="on" data-act="ignore-filter" data-v="all" aria-pressed="true">全部</button>
                         <button type="button" data-act="ignore-filter" data-v="todo" aria-pressed="false">待忽略</button>
                         <button type="button" data-act="ignore-filter" data-v="ignored" aria-pressed="false">已忽略</button>
@@ -4022,7 +4068,7 @@
                         <button class="stk-res-close" type="button" data-act="clean-res-close" title="收起清理结果" aria-label="收起清理结果">×</button>
                     </div>
                     <div class="stk-clean-res-bar">
-                        <div class="spi-filter" id="stk-clean-filter" style="margin:0" role="group" aria-label="清理结果筛选">
+                        <div class="spi-filter" id="stk-clean-filter" role="group" aria-label="清理结果筛选">
                             <button type="button" class="on" data-act="clean-filter" data-v="all" aria-pressed="true">全部</button>
                             <button type="button" data-act="clean-filter" data-v="success" aria-pressed="false">成功</button>
                             <button type="button" data-act="clean-filter" data-v="skipped" aria-pressed="false">跳过</button>
@@ -4033,8 +4079,8 @@
                         <table>
                             <thead>
                                 <tr>
-                                    <th scope="col" style="width:92px">目标</th>
-                                    <th scope="col" style="width:94px">类型</th>
+                                    <th scope="col" class="stk-col-target">目标</th>
+                                    <th scope="col" class="stk-col-type">类型</th>
                                     <th scope="col">结果</th>
                                 </tr>
                             </thead>
@@ -4084,7 +4130,7 @@
                         <span class="grow"></span>
                         <button class="stk-res-close" type="button" data-act="task-res-close" title="收起执行结果" aria-label="收起执行结果">×</button>
                     </div>
-                    <div class="spi-filter" id="stk-task-res-filter" style="margin:0 0 6px" role="group" aria-label="任务执行结果筛选">
+                    <div class="spi-filter" id="stk-task-res-filter" role="group" aria-label="任务执行结果筛选">
                         <button type="button" class="on" data-act="task-res-filter" data-v="all" aria-pressed="true">全部</button>
                         <button type="button" data-act="task-res-filter" data-v="success" aria-pressed="false">成功</button>
                         <button type="button" data-act="task-res-filter" data-v="skipped" aria-pressed="false">跳过</button>
@@ -4148,14 +4194,14 @@
                     </div>
                     <div class="stk-set-row">
                         <div class="stk-set-meta">
-                            <label class="spi-lab" style="min-height:20px;font-weight:500">
+                            <label class="spi-lab stk-wish-lab">
                                 <input type="checkbox" id="stk-wish-cat-on">
                                 <span>任务愿望单自动归类</span>
                             </label>
                             <div class="stk-set-desc">开启后，任务新增愿望单自动放入该 Steam 类别（不存在则自动新建）</div>
                         </div>
-                        <div style="display:inline-flex;align-items:center;gap:6px">
-                            <input class="stk-asf-in" id="stk-wish-cat" type="text" style="width:104px" placeholder="抽奖" aria-label="任务愿望单类别">
+                        <div class="stk-wish-ctrl">
+                            <input class="stk-asf-in" id="stk-wish-cat" type="text" placeholder="抽奖" aria-label="任务愿望单类别">
                             <button class="spi-btn sm" data-act="wish-cat-save" type="button">保存</button>
                         </div>
                     </div>
@@ -5528,7 +5574,7 @@
                 );
             })
             .join('');
-        ui.list.innerHTML = html || '<div class="spi-item"><span class="n" style="color:var(--stk-text-dim)">当前筛选下没有结果</span></div>';
+        ui.list.innerHTML = html || '<div class="spi-item"><span class="n dim">当前筛选下没有结果</span></div>';
         ui.list.hidden = false;
     }
 
