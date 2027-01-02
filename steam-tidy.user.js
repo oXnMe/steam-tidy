@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 整理助手
 // @namespace    https://github.com/oXnMe
-// @version      1.1.2
+// @version      1.1.3
 // @description  Steam 原生风格整理工具箱：按发行商/开发商批量忽略；批量取消愿望单、游戏关注、鉴赏家/创作者关注并退出群组；支持 Givee / GamesForFarm 任务自动补做、愿望单归类、ASF Demo 挂时长与移出库、存档保护及到期清理
 // @author       oXnMe
 // @license      MIT
@@ -1409,45 +1409,90 @@
 
     const taskRedirectCache = new Map();
 
-    // 解析任务站跳转链接（如 Givee 内部跳转地址 -> Steam 真实目标链接）
-    function resolveTaskRedirect(href) {
-        if (!href) return Promise.resolve('');
-        if (taskRedirectCache.has(href)) return Promise.resolve(taskRedirectCache.get(href));
+    function resolveTaskRedirectOnce(href) {
         return new Promise((resolve) => {
-            GM_xmlhttpRequest({
+            let settled = false;
+            let req = null;
+            const finish = (v) => {
+                if (settled) return;
+                settled = true;
+                resolve(v);
+            };
+            const tryEarly = (res) => {
+                const finalUrl = (res && res.finalUrl) || '';
+                if (finalUrl && (targetFromSteamUrl(finalUrl, 'wishlist') || foreignLink(finalUrl))) {
+                    taskRedirectCache.set(href, finalUrl);
+                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
+                    finish({ url: finalUrl, retryable: false, auth: false, reason: '' });
+                    return true;
+                }
+                const loc = (((res && res.responseHeaders) || '').match(/^location:\s*(\S+)/im) || [])[1] || '';
+                if (loc && (targetFromSteamUrl(loc, 'wishlist') || foreignLink(loc))) {
+                    taskRedirectCache.set(href, loc);
+                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
+                    finish({ url: loc, retryable: false, auth: false, reason: '' });
+                    return true;
+                }
+                if (/\/account\/auth|\?steam_login/i.test(finalUrl) || /\/account\/auth|\?steam_login/i.test(loc)) {
+                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
+                    finish({ url: '', retryable: false, auth: true, reason: '未登录或任务链接已脱敏' });
+                    return true;
+                }
+                return false;
+            };
+            req = GM_xmlhttpRequest({
                 method: 'GET',
                 url: href,
-                timeout: 15000,
+                timeout: 18000,
                 headers: {
                     'Cache-Control': 'no-cache, no-store, max-age=0',
                     Pragma: 'no-cache'
                 },
                 anonymous: false,
+                onreadystatechange: (res) => {
+                    if (res && res.readyState >= 2) tryEarly(res);
+                },
                 onload: (res) => {
-                    const finalUrl = res.finalUrl || '';
-                    if (targetFromSteamUrl(finalUrl, 'wishlist') || foreignLink(finalUrl)) {
-                        taskRedirectCache.set(href, finalUrl);
-                        return resolve(finalUrl);
+                    if (settled) return;
+                    if (tryEarly(res)) return;
+                    if (res.status === 429 || res.status >= 500) {
+                        return finish({ url: '', retryable: true, auth: false, reason: describeStatus(res.status) });
                     }
-                    const loc = ((res.responseHeaders || '').match(/^location:\s*(\S+)/im) || [])[1] || '';
-                    if (loc && (targetFromSteamUrl(loc, 'wishlist') || foreignLink(loc))) {
-                        taskRedirectCache.set(href, loc);
-                        return resolve(loc);
-                    }
-                    if (/\/account\/auth|\?steam_login/i.test(finalUrl)) return resolve('');
                     const body = res.responseText || '';
                     const meta = (body.match(/<meta[^>]*http-equiv=["']refresh["'][^>]*url=([^"'>\s]+)/i) || [])[1]
                         || (body.match(/(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/i) || [])[1]
                         || (body.match(/https?:\/\/(?:store\.steampowered\.com\/(?:(?:agecheck\/)?app\/\d+|curator\/\d+|(?:developer|publisher|dev|pub)\/[^/?#"'<>\s]+)|steamcommunity\.com\/(?:groups\/[^/?#"'\s]+|gid\/\d+))/i) || [])[0]
                         || '';
                     const found = ht(meta).trim();
-                    if (found) taskRedirectCache.set(href, found);
-                    resolve(found);
+                    if (found) {
+                        taskRedirectCache.set(href, found);
+                        return finish({ url: found, retryable: false, auth: false, reason: '' });
+                    }
+                    finish({ url: '', retryable: res.status >= 400 || !body, auth: false, reason: res.status >= 400 ? describeStatus(res.status) : '未解析出 Steam 链接' });
                 },
-                onerror: () => resolve(''),
-                ontimeout: () => resolve('')
+                onerror: () => finish({ url: '', retryable: true, auth: false, reason: '网络/被拦截' }),
+                ontimeout: () => finish({ url: '', retryable: true, auth: false, reason: '跳转超时' })
             });
         });
+    }
+
+    async function resolveTaskRedirectDetail(href) {
+        if (!href) return { url: '', auth: false, reason: '空链接' };
+        if (taskRedirectCache.has(href)) return { url: taskRedirectCache.get(href), auth: false, reason: '' };
+        let last = { url: '', retryable: false, auth: false, reason: '' };
+        const delays = [900, 1800];
+        for (let attempt = 0; attempt <= delays.length; attempt++) {
+            last = await resolveTaskRedirectOnce(href);
+            if (last.url || last.auth || !last.retryable || attempt === delays.length || taskState.stop) break;
+            await sleep(delays[attempt]);
+        }
+        return last;
+    }
+
+    // 解析任务站跳转链接（如 Givee 内部跳转地址 -> Steam 真实目标链接）
+    async function resolveTaskRedirect(href) {
+        const r = await resolveTaskRedirectDetail(href);
+        return r.url || '';
     }
 
     async function fetchTaskHtml(url) {
@@ -7497,33 +7542,81 @@
         return used ? 'task' : 'user';
     }
 
+    async function diagnoseAppStoreAccess(appId) {
+        const page = await gmGetPage('https://store.steampowered.com/app/' + appId + '/?l=english', 15000);
+        if (!page || !page.html) return { owned: false, regionLocked: false };
+        const html = page.html;
+        const owned = html.indexOf('ds_owned_flag ds_flag') >= 0
+            || html.indexOf('class="already_in_library"') >= 0
+            || /"owned"\s*:\s*true\b/i.test(html);
+        if (owned) return { owned: true, regionLocked: false };
+        const regionLocked = /currently unavailable in your region|not available in your region|地区不可用/i.test(html)
+            || /id=["']error_box["']/i.test(html)
+            || /^https?:\/\/store\.steampowered\.com\/?(?:\?|$)/i.test(page.finalUrl || '');
+        return { owned: false, regionLocked: regionLocked };
+    }
+
     async function taskFillTarget(t, st, sid) {
         const p = taskTargetPresent(t, st);
         const cross = isTaskCrossOrigin();
         const jobs = [];
+        let ownedWish = false;
         if (t.type === 'app') {
+            const isOwned = !!(st && st.us && st.us.owned && st.us.owned.has(Number(t.id)));
             (t.actions || []).forEach((a) => {
-                if ((a === 'wishlist' || a === 'follow') && p[a] !== true) {
-                    jobs.push(cross
-                        ? gmTaskAction(a === 'wishlist' ? 'addWishlist' : 'follow', t.id, sid)
-                        : (a === 'wishlist' ? requestAddWishlist(t.id, sid) : requestFollowStore(t.id, sid)));
+                if (a === 'wishlist' && p.wishlist !== true) {
+                    if (isOwned) {
+                        ownedWish = true;
+                        return;
+                    }
+                    jobs.push({
+                        kind: 'wishlist',
+                        run: cross ? gmTaskAction('addWishlist', t.id, sid) : requestAddWishlist(t.id, sid)
+                    });
+                } else if (a === 'follow' && p.follow !== true) {
+                    jobs.push({
+                        kind: 'follow',
+                        run: cross ? gmTaskAction('follow', t.id, sid) : requestFollowStore(t.id, sid)
+                    });
                 }
             });
         } else if (t.type === 'curator' && p.curator !== true) {
-            jobs.push(cross ? gmTaskAction('followCurator', t.id, sid) : requestFollowCurator(t.id, sid));
+            jobs.push({ kind: 'curator', run: cross ? gmTaskAction('followCurator', t.id, sid) : requestFollowCurator(t.id, sid) });
         } else if (t.type === 'creator' && p.creator !== true) {
             const cid = (st && st.creatorIds && st.creatorIds[String(t.id)]) || await resolveCreatorClanId(t.id);
-            if (!cid) return { calls: 0, failed: ['无法解析创作者主页 clanid：' + t.id] };
-            jobs.push(cross ? gmTaskAction('followCurator', cid, sid) : requestFollowCurator(cid, sid));
+            if (!cid) return { calls: 0, failed: ['无法解析创作者主页 clanid：' + t.id], already: false, ownedWish: false };
+            jobs.push({ kind: 'creator', run: cross ? gmTaskAction('followCurator', cid, sid) : requestFollowCurator(cid, sid) });
         } else if (t.type === 'group' && p.group !== true) {
-            jobs.push(requestJoinGroup(t.id, st && st.groups));
+            jobs.push({ kind: 'group', run: requestJoinGroup(t.id, st && st.groups) });
         }
-        if (!jobs.length) return { calls: 0, failed: [], already: false };
-        const rs = await Promise.all(jobs);
-        const failed = rs.filter((r) => !r.ok).map((r) => r.reason || '失败');
-        const calls = rs.filter((r) => r.ok && !r.already).length;
-        const already = rs.length > 0 && rs.every((r) => r.ok && r.already);
-        return { calls: calls, failed: failed, already: already };
+        if (!jobs.length) return { calls: 0, failed: [], already: false, ownedWish: ownedWish };
+        const rs = await Promise.all(jobs.map((j) => j.run));
+        const failed = [];
+        let calls = 0;
+        let allAlready = true;
+        let appDiag = null;
+        for (let i = 0; i < rs.length; i++) {
+            let r = rs[i];
+            if (!r.ok && (jobs[i].kind === 'wishlist' || jobs[i].kind === 'follow')) {
+                if (!appDiag) appDiag = await diagnoseAppStoreAccess(t.id);
+                if (jobs[i].kind === 'wishlist' && appDiag.owned) {
+                    ownedWish = true;
+                    continue;
+                }
+                if (appDiag.regionLocked) {
+                    r = { ok: false, reason: '游戏锁区或不可用（请自行切区完成）' };
+                }
+            }
+            if (!r.ok) {
+                failed.push(r.reason || '失败');
+                allAlready = false;
+            } else if (!r.already) {
+                calls++;
+                allAlready = false;
+            }
+        }
+        const already = rs.length > 0 && failed.length === 0 && calls === 0 && !ownedWish && allAlready;
+        return { calls: calls, failed: failed, already: already, ownedWish: ownedWish };
     }
 
     function resetTaskRes(title) {
@@ -7649,18 +7742,31 @@
                     appendTaskRes(formatTaskTitle(url, taskSiteOf(url)), url, '✘ 页面读取失败', 'fail', url);
                     continue;
                 }
+                const redirectFails = [];
                 if (parsed.pendingRedirects && parsed.pendingRedirects.length) {
                     const resolvedList = [];
+                    const gap = Math.max(280, Math.round(CFG.taskGap * 0.7));
                     for (let rIdx = 0; rIdx < parsed.pendingRedirects.length; rIdx++) {
                         if (taskState.stop) break;
                         const item = parsed.pendingRedirects[rIdx];
                         taskMsg('正在解析跳转链接 ' + (rIdx + 1) + '/' + parsed.pendingRedirects.length + '...', '');
-                        const realUrl = await resolveTaskRedirect(item.href);
+                        const rInfo = await resolveTaskRedirectDetail(item.href);
+                        const realUrl = rInfo.url || '';
                         if (realUrl && foreignLink(realUrl)) continue;
                         const target = realUrl ? targetFromSteamUrl(realUrl, item.actions, item.meta) : null;
-                        if (target) resolvedList.push(target);
-                        else parsed.masked++;
-                        if (rIdx + 1 < parsed.pendingRedirects.length) await sleep(120);
+                        if (target) {
+                            resolvedList.push(target);
+                        } else {
+                            parsed.masked++;
+                            if (!rInfo.auth) {
+                                redirectFails.push({
+                                    text: item.text || '任务链接',
+                                    href: item.href,
+                                    reason: rInfo.reason || '跳转解析失败'
+                                });
+                            }
+                        }
+                        if (rIdx + 1 < parsed.pendingRedirects.length && !taskState.stop) await sleep(gap);
                     }
                     if (resolvedList.length) {
                         parsed.targets = mergeTargets(parsed.targets.concat(resolvedList));
@@ -7668,13 +7774,20 @@
                 }
                 if (!parsed.targets.length) {
                     failed++;
-                    const reason = parsed.masked
-                        ? '任务链接已脱敏（多为已完成任务或未登录），请改用导入 JSON 补录'
-                        : '没有识别到四类 Steam 目标';
+                    const reason = redirectFails.length
+                        ? '跳转解析失败（' + redirectFails[0].reason + '），请稍后重试'
+                        : (parsed.masked
+                            ? '任务链接已脱敏（多为已完成任务或未登录），请改用导入 JSON 补录'
+                            : '没有识别到四类 Steam 目标');
                     notes.push(url + '：' + reason);
-                    appendTaskRes(formatTaskTitle(url, parsed.site), url, parsed.masked ? '✘ 链接已脱敏' : '✘ 无 Steam 目标', 'fail', reason);
+                    appendTaskRes(formatTaskTitle(url, parsed.site), url, redirectFails.length ? '✘ 跳转解析失败' : (parsed.masked ? '✘ 链接已脱敏' : '✘ 无 Steam 目标'), 'fail', reason);
                     continue;
                 }
+                redirectFails.forEach((rf) => {
+                    const msg = '跳转解析失败：' + rf.reason;
+                    notes.push(rf.text + '：' + msg);
+                    appendTaskRes(rf.text, rf.href, '✘ ' + msg, 'fail', rf.href + ' · ' + rf.reason);
+                });
 
                 const sid = await steamSessionId();
                 const st = sid
@@ -7744,10 +7857,12 @@
                     const segs = [];
                     let rowState = 'skipped';
                     let normalOk = true;
+                    let skipWishCat = false;
                     if (hasNormalAppAct) {
                         if (sid) {
                             const r = await taskFillTarget(t, st, sid);
                             filled += r.calls;
+                            if (r.ownedWish) skipWishCat = true;
                             if (r.failed.length) {
                                 normalOk = false;
                                 const ftxt = r.failed.join(' / ');
@@ -7755,8 +7870,10 @@
                                 segs.push({ text: '✘ ' + ftxt, color: C_BAD, title: ftxt });
                                 rowState = 'fail';
                             } else if (r.calls > 0) {
-                                segs.push({ text: '✔ 已补做', color: C_OK });
+                                segs.push({ text: r.ownedWish ? '✔ 已补做 · 已拥有跳过愿望单' : '✔ 已补做', color: C_OK });
                                 rowState = 'success';
+                            } else if (r.ownedWish) {
+                                segs.push({ text: '○ 已拥有（跳过加愿望单）', color: C_MUTE });
                             } else {
                                 if (r.already && t.type === 'group' && !prevTargetMap.has(targetKey(t))) {
                                     const usedElsewhere = db.records.some((x) => x.taskUrl !== url
@@ -7771,7 +7888,7 @@
                         }
                     }
 
-                    if (hasWish && t.origin !== 'user' && normalOk && sid) {
+                    if (hasWish && t.origin !== 'user' && normalOk && !skipWishCat && sid) {
                         wishCatQueue.push(String(t.id));
                     }
 
@@ -7801,6 +7918,9 @@
                     appendTaskRes(taskTargetText(t), targetSteamUrl(t), segs.length === 1 && !hasPlay ? segs[0].text : segs, rowState,
                         segs.map((s) => s.title || s.text).join(' · '));
                     await sleep(CFG.taskGap);
+                }
+                if (parsed.masked && prevRec && Array.isArray(prevRec.targets) && prevRec.targets.length) {
+                    rec.targets = mergeTargets(prevRec.targets.concat(rec.targets));
                 }
                 upsertTaskRecord(db, rec);
                 writeTaskDb(db);
@@ -7884,13 +8004,14 @@
                     segments.push({ text: t.removed ? '✔ 已移出库' : '○ 保留在库中', color: C_MUTE });
                 }
             }
+            const isOwned = !!(userState && userState.owned && userState.owned.has(Number(t.id)));
             const inWishlist = !userState || !userState.wishlist || userState.wishlist.has(Number(t.id));
             const isFollowed = !userState || !userState.followed || userState.followed.has(Number(t.id));
 
             const wishJob = hasWish
                 ? (inWishlist
                     ? (cross ? gmTaskAction('removeWishlist', t.id, sid) : requestRemoveWishlist(t.id, sid))
-                    : Promise.resolve({ ok: true, skipped: true }))
+                    : Promise.resolve({ ok: true, skipped: true, owned: isOwned }))
                 : Promise.resolve(null);
             const followJob = hasFollow
                 ? (isFollowed
@@ -7899,14 +8020,19 @@
                 : Promise.resolve(null);
 
             const [wish, follow] = await Promise.all([wishJob, followJob]);
+            const needDiag = (wish && !wish.ok) || (follow && !follow.ok);
+            const appDiag = needDiag ? await diagnoseAppStoreAccess(t.id) : null;
             if (wish) {
                 if (wish.ok && wish.skipped) {
-                    segments.push({ text: '愿望单 ○ 不在', color: C_MUTE });
+                    segments.push({ text: wish.owned ? '愿望单 ○ 已拥有·跳过' : '愿望单 ○ 不在', color: C_MUTE });
                 } else if (wish.ok) {
                     segments.push({ text: '愿望单 ✔ 已移除', color: C_OK });
                     if (resultState !== 'fail') resultState = 'success';
                 } else {
-                    segments.push({ text: '愿望单 ✘ ' + wish.reason, color: C_BAD, title: wish.reason });
+                    const reason = appDiag && appDiag.regionLocked
+                        ? '游戏锁区或不可用（请自行切区清理）'
+                        : wish.reason;
+                    segments.push({ text: '愿望单 ✘ ' + reason, color: C_BAD, title: reason });
                     resultState = 'fail';
                 }
             }
@@ -7917,7 +8043,10 @@
                     segments.push({ text: '关注 ✔ 已取消', color: C_OK });
                     if (resultState !== 'fail') resultState = 'success';
                 } else {
-                    segments.push({ text: '关注 ✘ ' + follow.reason, color: C_BAD, title: follow.reason });
+                    const reason = appDiag && appDiag.regionLocked
+                        ? '游戏锁区或不可用（请自行切区清理）'
+                        : follow.reason;
+                    segments.push({ text: '关注 ✘ ' + reason, color: C_BAD, title: reason });
                     resultState = 'fail';
                 }
             }
