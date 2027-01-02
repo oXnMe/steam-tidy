@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 整理助手
 // @namespace    https://github.com/oXnMe
-// @version      1.1.3
+// @version      1.1.4
 // @description  Steam 原生风格整理工具箱：按发行商/开发商批量忽略；批量取消愿望单、游戏关注、鉴赏家/创作者关注并退出群组；支持 Givee / GamesForFarm 任务自动补做、愿望单归类、ASF Demo 挂时长与移出库、存档保护及到期清理
 // @author       oXnMe
 // @license      MIT
@@ -878,7 +878,7 @@
                     id,
                     vanity,
                     pageUrl,
-                    state: readGroupState(html),
+                    state: isGroupPageMember(html),
                     form: parseLeaveForm(html),
                     sessionId: (html.match(/g_sessionID\s*=\s*["']([^"']+)["']/) || [])[1] || null,
                     steamId: pickMySteamId(html)
@@ -1135,6 +1135,9 @@
         }
         if (hit >= 0) {
             const old = db.records[hit];
+            if (old.completedAt && !rec.completedAt) rec.completedAt = old.completedAt;
+            if (old.drawAt && !rec.drawAt) rec.drawAt = old.drawAt;
+            if (old.note && !rec.note) rec.note = old.note;
             const keep = {};
             (old.targets || []).forEach((t) => { keep[t.type + '|' + t.id] = t; });
             rec.targets.forEach((t) => {
@@ -1143,8 +1146,8 @@
                 if (prev.origin === 'user') t.origin = 'user';
                 if (prev.subid && !t.subid) t.subid = prev.subid;
                 if (prev.name && !t.name) t.name = prev.name;
-                if (prev.played) t.played = true;
-                if (prev.removed) t.removed = true;
+                if (prev.played && t.played === undefined) t.played = true;
+                if (prev.removed && t.removed === undefined) t.removed = true;
             });
             db.records[hit] = rec;
         } else {
@@ -1408,42 +1411,63 @@
     }
 
     const taskRedirectCache = new Map();
+    let manualRedirectSupported = null;
 
-    function resolveTaskRedirectOnce(href) {
+    function parseLocationHeader(headers, baseUrl) {
+        const m = String(headers || '').match(/^location:\s*(\S+)/im);
+        if (!m || !m[1]) return '';
+        try {
+            return new URL(m[1].trim(), baseUrl).href;
+        } catch (e) {
+            return m[1].trim();
+        }
+    }
+
+    function resolveTaskRedirectOnce(href, mode) {
+        const useManual = mode === 'manual';
         return new Promise((resolve) => {
             let settled = false;
             let req = null;
-            const finish = (v) => {
+            const finish = (v, abortReq) => {
                 if (settled) return;
                 settled = true;
+                if (abortReq) {
+                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
+                }
                 resolve(v);
             };
             const tryEarly = (res) => {
                 const finalUrl = (res && res.finalUrl) || '';
                 if (finalUrl && (targetFromSteamUrl(finalUrl, 'wishlist') || foreignLink(finalUrl))) {
-                    taskRedirectCache.set(href, finalUrl);
-                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
-                    finish({ url: finalUrl, retryable: false, auth: false, reason: '' });
+                    finish({ url: finalUrl, retryable: false, auth: false, reason: '' }, true);
                     return true;
                 }
-                const loc = (((res && res.responseHeaders) || '').match(/^location:\s*(\S+)/im) || [])[1] || '';
-                if (loc && (targetFromSteamUrl(loc, 'wishlist') || foreignLink(loc))) {
-                    taskRedirectCache.set(href, loc);
-                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
-                    finish({ url: loc, retryable: false, auth: false, reason: '' });
-                    return true;
+                const loc = parseLocationHeader(res && res.responseHeaders, href);
+                if (loc) {
+                    if (useManual) manualRedirectSupported = true;
+                    if (targetFromSteamUrl(loc, 'wishlist') || foreignLink(loc)) {
+                        finish({ url: loc, retryable: false, auth: false, reason: '' }, true);
+                        return true;
+                    }
+                    if (/\/account\/auth|\?steam_login/i.test(loc)) {
+                        finish({ url: '', retryable: false, auth: true, reason: '未登录或任务链接已脱敏' }, true);
+                        return true;
+                    }
+                    if (useManual && res.status >= 300 && res.status < 400 && loc !== href) {
+                        finish({ url: '', hop: loc, retryable: false, auth: false, reason: '' }, true);
+                        return true;
+                    }
                 }
-                if (/\/account\/auth|\?steam_login/i.test(finalUrl) || /\/account\/auth|\?steam_login/i.test(loc)) {
-                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
-                    finish({ url: '', retryable: false, auth: true, reason: '未登录或任务链接已脱敏' });
+                if (/\/account\/auth|\?steam_login/i.test(finalUrl)) {
+                    finish({ url: '', retryable: false, auth: true, reason: '未登录或任务链接已脱敏' }, true);
                     return true;
                 }
                 return false;
             };
-            req = GM_xmlhttpRequest({
+            const opt = {
                 method: 'GET',
                 url: href,
-                timeout: 18000,
+                timeout: useManual ? 10000 : 15000,
                 headers: {
                     'Cache-Control': 'no-cache, no-store, max-age=0',
                     Pragma: 'no-cache'
@@ -1455,6 +1479,10 @@
                 onload: (res) => {
                     if (settled) return;
                     if (tryEarly(res)) return;
+                    if (useManual && (res.status === 0 || (res.status >= 300 && res.status < 400))) {
+                        manualRedirectSupported = false;
+                        return finish({ url: '', fallbackFollow: true, retryable: false, auth: false, reason: '' });
+                    }
                     if (res.status === 429 || res.status >= 500) {
                         return finish({ url: '', retryable: true, auth: false, reason: describeStatus(res.status) });
                     }
@@ -1465,25 +1493,50 @@
                         || '';
                     const found = ht(meta).trim();
                     if (found) {
-                        taskRedirectCache.set(href, found);
                         return finish({ url: found, retryable: false, auth: false, reason: '' });
                     }
                     finish({ url: '', retryable: res.status >= 400 || !body, auth: false, reason: res.status >= 400 ? describeStatus(res.status) : '未解析出 Steam 链接' });
                 },
-                onerror: () => finish({ url: '', retryable: true, auth: false, reason: '网络/被拦截' }),
+                onerror: () => finish(useManual
+                    ? { url: '', fallbackFollow: true, retryable: true, auth: false, reason: '网络/被拦截' }
+                    : { url: '', retryable: true, auth: false, reason: '网络/被拦截' }),
                 ontimeout: () => finish({ url: '', retryable: true, auth: false, reason: '跳转超时' })
-            });
+            };
+            if (useManual) opt.redirect = 'manual';
+            req = GM_xmlhttpRequest(opt);
         });
+    }
+
+    async function resolveTaskRedirectStep(href) {
+        let cur = href;
+        for (let hop = 0; hop < 3; hop++) {
+            const mode = manualRedirectSupported === false ? 'follow' : 'manual';
+            let r = await resolveTaskRedirectOnce(cur, mode);
+            if (r.fallbackFollow && !taskState.stop) {
+                r = await resolveTaskRedirectOnce(cur, 'follow');
+                if (r.url || r.auth) manualRedirectSupported = false;
+            }
+            if (r.hop && !taskState.stop) {
+                cur = r.hop;
+                continue;
+            }
+            return r;
+        }
+        return await resolveTaskRedirectOnce(cur, 'follow');
     }
 
     async function resolveTaskRedirectDetail(href) {
         if (!href) return { url: '', auth: false, reason: '空链接' };
         if (taskRedirectCache.has(href)) return { url: taskRedirectCache.get(href), auth: false, reason: '' };
         let last = { url: '', retryable: false, auth: false, reason: '' };
-        const delays = [900, 1800];
+        const delays = [600, 1400];
         for (let attempt = 0; attempt <= delays.length; attempt++) {
-            last = await resolveTaskRedirectOnce(href);
-            if (last.url || last.auth || !last.retryable || attempt === delays.length || taskState.stop) break;
+            last = await resolveTaskRedirectStep(href);
+            if (last.url) {
+                taskRedirectCache.set(href, last.url);
+                break;
+            }
+            if (last.auth || !last.retryable || attempt === delays.length || taskState.stop) break;
             await sleep(delays[attempt]);
         }
         return last;
@@ -5736,6 +5789,7 @@
         state.tags.publisher.forEach((name) => jobs.push({ name: name, kind: 'publisher' }));
         state.tags.developer.forEach((name) => jobs.push({ name: name, kind: 'developer' }));
         if (!jobs.length) return say('先添加发行商或开发商', 'bad');
+        if (isTaskCrossOrigin()) return say('批量忽略功能需在 Steam 商店页面使用', 'bad');
         if (!sessionId()) return say('未登录 Steam，无法读取账号数据', 'bad');
 
         state.stop = false;
@@ -6059,18 +6113,28 @@
         try {
             const ownedAppIDs = new Set();
             let rawWishlist = [];
-            const userdataRes = await fetch('https://store.steampowered.com/dynamicstore/userdata/?' + nocache, {
-                credentials: 'include'
-            });
-            const userdata = await userdataRes.json().catch(() => null);
-            if (!userdata) {
-                setCleanMsg('商店返回的不是数据（可能被跳到登录页），请刷新页面后重试。', 'bad');
-                return;
+            if (isTaskCrossOrigin()) {
+                const us = await gmUserState();
+                if (!us) {
+                    setCleanMsg('商店返回的不是数据（可能未登录或会话失效），请刷新后重试。', 'bad');
+                    return;
+                }
+                us.owned.forEach((id) => ownedAppIDs.add(Number(id)));
+                rawWishlist = Array.from(us.wishlist).map(Number);
+            } else {
+                const userdataRes = await fetch('https://store.steampowered.com/dynamicstore/userdata/?' + nocache, {
+                    credentials: 'include'
+                });
+                const userdata = await userdataRes.json().catch(() => null);
+                if (!userdata) {
+                    setCleanMsg('商店返回的不是数据（可能被跳到登录页），请刷新页面后重试。', 'bad');
+                    return;
+                }
+                if (Array.isArray(userdata.rgOwnedApps)) {
+                    userdata.rgOwnedApps.forEach((id) => ownedAppIDs.add(Number(id)));
+                }
+                if (Array.isArray(userdata.rgWishlist)) rawWishlist = userdata.rgWishlist.map(Number);
             }
-            if (Array.isArray(userdata.rgOwnedApps)) {
-                userdata.rgOwnedApps.forEach((id) => ownedAppIDs.add(Number(id)));
-            }
-            if (Array.isArray(userdata.rgWishlist)) rawWishlist = userdata.rgWishlist.map(Number);
             if (rawWishlist.length === 0) {
                 setCleanMsg('未能读到愿望单数据（可能未登录或接口结构有变动）。', 'bad');
                 return;
@@ -6249,7 +6313,7 @@
                         }
                     } else if (pageState === 'in') {
                         const after = await gmGet(info.pageUrl + '?_=' + Date.now(), 20000);
-                        const afterState = readGroupState(after);
+                        const afterState = isGroupPageMember(after);
                         if (afterState === 'out') left = true;
                         else if (afterState === 'in') left = false;
                     }
@@ -6276,9 +6340,7 @@
 
     async function doClean() {
         if (state.busy) return;
-        const sid = sessionId();
-        if (!sid) return setCleanMsg('错误：未找到登录状态', 'bad');
-
+        const cross = isTaskCrossOrigin();
         const targets = parseTargets(ui.clean.input.value);
         if (targets.length === 0) return setCleanMsg('未识别到有效的 Steam 链接或 AppID！', 'bad');
 
@@ -6287,6 +6349,13 @@
         const hasCurator = targets.some((t) => t.type === 'curator');
         const hasCreator = targets.some((t) => t.type === 'creator');
         const hasGroup = targets.some((t) => t.type === 'group');
+
+        let sid = '';
+        if (hasApp || hasCurator || hasCreator) {
+            if (cross) setCleanMsg('正在读取 Steam 登录状态...', '');
+            sid = await steamSessionId();
+            if (!sid) return setCleanMsg('错误：未找到 Steam 登录状态', 'bad');
+        }
 
         cleanState.stop = false;
         cleanState.lastGroupsError = '';
@@ -6304,7 +6373,9 @@
         setCleanMsg('正在读取当前账户状态...', '');
         cleanProgress(0, targets.length);
 
-        const userState = (hasApp || hasCurator || hasCreator) ? await requestUserState() : null;
+        const userState = (hasApp || hasCurator || hasCreator)
+            ? (cross ? await gmUserState() : await requestUserState())
+            : null;
         const groupCtx = { loaded: false, myGroups: null };
         if (hasGroup) setCleanMsg('正在读取群组信息...', '');
 
@@ -6324,11 +6395,13 @@
                     const inWishlist = !userState || !userState.wishlist || userState.wishlist.has(Number(target.id));
                     const isFollowed = !userState || !userState.followed || userState.followed.has(Number(target.id));
                     const jobs = [
-                        inWishlist ? requestRemoveWishlist(target.id, sid) : Promise.resolve({ ok: true, skipped: true })
+                        inWishlist
+                            ? (cross ? gmTaskAction('removeWishlist', target.id, sid) : requestRemoveWishlist(target.id, sid))
+                            : Promise.resolve({ ok: true, skipped: true })
                     ];
                     if (withUnfollow) {
                         jobs.push(isFollowed
-                            ? requestUnfollowStore(target.id, sid)
+                            ? (cross ? gmTaskAction('unfollow', target.id, sid) : requestUnfollowStore(target.id, sid))
                             : Promise.resolve({ ok: true, untouched: true }));
                     }
                     const [wish, follow] = await Promise.all(jobs);
@@ -6358,7 +6431,7 @@
                     if (!isFollowed) {
                         segments.push({ text: '关注 ○ 未关注', color: C_MUTE });
                     } else {
-                        const res = await requestUnfollowCurator(target.id, sid);
+                        const res = cross ? await gmTaskAction('unfollowCurator', target.id, sid) : await requestUnfollowCurator(target.id, sid);
                         if (res.ok) {
                             segments.push({ text: '关注 ✔ 已取消', color: C_OK });
                             resultState = 'success';
@@ -6377,7 +6450,7 @@
                         if (!isFollowed) {
                             segments.push({ text: '关注 ○ 未关注', color: C_MUTE });
                         } else {
-                            const res = await requestUnfollowCurator(cid, sid);
+                            const res = cross ? await gmTaskAction('unfollowCurator', cid, sid) : await requestUnfollowCurator(cid, sid);
                             if (res.ok) {
                                 segments.push({ text: '关注 ✔ 已取消', color: C_OK });
                                 resultState = 'success';
@@ -6690,6 +6763,7 @@
             box.hidden = true;
             box.textContent = '';
             box.classList.remove('due-alert');
+            box.removeAttribute('data-asf-state');
             return;
         }
         const now = Date.now();
@@ -6697,14 +6771,15 @@
         box.textContent = '';
         if (idle.status === 'running') {
             box.classList.remove('due-alert');
+            box.setAttribute('data-asf-state', 'running');
             const active = idle.items.filter((x) => !x.done);
             const maxEnd = active.reduce((m, x) => Math.max(m, x.endAt || 0), 0);
             const remain = formatCountdown(maxEnd - now);
-            const names = active.map((x) => (x.name ? x.name + ' (' + x.id + ')' : 'App ' + x.id)).join('、');
             const top = document.createElement('div');
             top.className = 'stk-ctx-top';
             const title = document.createElement('span');
             title.className = 'stk-ctx-title';
+            title.setAttribute('data-asf-banner-cd', '1');
             title.textContent = 'ASF 挂时长中 · 剩余 ' + remain;
             top.appendChild(title);
             const sp = document.createElement('span');
@@ -6729,6 +6804,7 @@
             box.appendChild(sub);
         } else {
             box.classList.add('due-alert');
+            box.setAttribute('data-asf-state', 'done');
             const names = idle.items.map((x) => (x.name ? x.name + ' (' + x.id + ')' : 'App ' + x.id)).join('、');
             const top = document.createElement('div');
             top.className = 'stk-ctx-top';
@@ -6844,7 +6920,16 @@
         const now = Date.now();
         const dueItems = idle.items.filter((x) => !x.done && now >= x.endAt);
         if (!dueItems.length) {
-            renderAsfBanner();
+            const box = ui && ui.task.asfBanner;
+            const cdEl = box && !box.hidden && box.getAttribute('data-asf-state') === 'running'
+                ? $('[data-asf-banner-cd]', box) : null;
+            if (cdEl) {
+                const active = idle.items.filter((x) => !x.done);
+                const maxEnd = active.reduce((m, x) => Math.max(m, x.endAt || 0), 0);
+                cdEl.textContent = 'ASF 挂时长中 · 剩余 ' + formatCountdown(maxEnd - now);
+            } else {
+                renderAsfBanner();
+            }
             if (ui && ui.task.recs) {
                 $$('[data-asf-cd]', ui.task.recs).forEach((el) => {
                     const id = el.getAttribute('data-asf-cd');
@@ -7727,12 +7812,27 @@
         taskProgress(0, urls.length);
         let made = 0;
         let filled = 0;
+        let skippedDone = 0;
         let failed = 0;
         const notes = [];
         try {
             for (let i = 0; i < urls.length; i++) {
                 if (taskState.stop) break;
                 const url = urls[i];
+                const savedRec = readTaskDb().records.find((r) => r.taskUrl === url);
+                if (savedRec && Number.isFinite(Date.parse(savedRec.completedAt))) {
+                    skippedDone++;
+                    const doneAt = formatShortTime(savedRec.completedAt);
+                    appendTaskRes(
+                        formatTaskTitle(url, savedRec.site),
+                        url,
+                        '○ 已标记完成·跳过',
+                        'skipped',
+                        '已完成于 ' + doneAt + '，跳过重复执行'
+                    );
+                    taskProgress(i + 1, urls.length);
+                    continue;
+                }
                 taskMsg('正在检测并补做 ' + (i + 1) + '/' + urls.length + '：' + url, '');
                 const html = await fetchTaskHtml(url);
                 const parsed = html ? parseTaskPage(html, url, Date.now()) : null;
@@ -7744,15 +7844,35 @@
                 }
                 const redirectFails = [];
                 if (parsed.pendingRedirects && parsed.pendingRedirects.length) {
+                    const list = parsed.pendingRedirects;
+                    const totalR = list.length;
+                    const resolvedEntries = new Array(totalR);
+                    const concurrency = Math.min(CFG.taskGap >= 800 ? 2 : 3, totalR);
+                    const stagger = Math.min(180, Math.max(80, Math.round(CFG.taskGap * 0.25)));
+                    let nextIdx = 0;
+                    let doneR = 0;
+                    taskMsg('正在解析跳转链接 0/' + totalR + '...', '');
+                    const worker = async (slot) => {
+                        if (slot > 0) await sleep(stagger * slot);
+                        while (!taskState.stop) {
+                            const rIdx = nextIdx++;
+                            if (rIdx >= totalR) break;
+                            const item = list[rIdx];
+                            const rInfo = await resolveTaskRedirectDetail(item.href);
+                            doneR++;
+                            taskMsg('正在解析跳转链接 ' + doneR + '/' + totalR + '...', '');
+                            resolvedEntries[rIdx] = { item: item, info: rInfo };
+                            if (nextIdx < totalR && !taskState.stop) await sleep(stagger);
+                        }
+                    };
+                    await Promise.all(Array.from({ length: concurrency }, (_, slot) => worker(slot)));
                     const resolvedList = [];
-                    const gap = Math.max(280, Math.round(CFG.taskGap * 0.7));
-                    for (let rIdx = 0; rIdx < parsed.pendingRedirects.length; rIdx++) {
-                        if (taskState.stop) break;
-                        const item = parsed.pendingRedirects[rIdx];
-                        taskMsg('正在解析跳转链接 ' + (rIdx + 1) + '/' + parsed.pendingRedirects.length + '...', '');
-                        const rInfo = await resolveTaskRedirectDetail(item.href);
+                    resolvedEntries.forEach((entry) => {
+                        if (!entry) return;
+                        const item = entry.item;
+                        const rInfo = entry.info;
                         const realUrl = rInfo.url || '';
-                        if (realUrl && foreignLink(realUrl)) continue;
+                        if (realUrl && foreignLink(realUrl)) return;
                         const target = realUrl ? targetFromSteamUrl(realUrl, item.actions, item.meta) : null;
                         if (target) {
                             resolvedList.push(target);
@@ -7766,8 +7886,7 @@
                                 });
                             }
                         }
-                        if (rIdx + 1 < parsed.pendingRedirects.length && !taskState.stop) await sleep(gap);
-                    }
+                    });
                     if (resolvedList.length) {
                         parsed.targets = mergeTargets(parsed.targets.concat(resolvedList));
                     }
@@ -7961,8 +8080,12 @@
                 taskProgress(i + 1, urls.length);
             }
             renderTaskRecords();
-            const msg = '存档 ' + made + ' 条，补做 ' + filled + ' 个动作，失败 ' + failed + ' 条';
-            taskMsg(notes.length ? msg + '；' + notes.slice(0, 3).join(' | ') : msg, failed || notes.length ? 'bad' : 'good');
+            const failItems = taskState.resStats.fail || 0;
+            const msg = '存档 ' + made + ' 条，补做 ' + filled + ' 个动作'
+                + (skippedDone ? '，跳过已完成 ' + skippedDone + ' 条' : '')
+                + (failed ? '，任务失败 ' + failed + ' 条' : '')
+                + (failItems ? '，失败 ' + failItems + ' 项' : '，失败 0 项');
+            taskMsg(notes.length ? msg + '；' + notes.slice(0, 3).join(' | ') : msg, failed || failItems || notes.length ? 'bad' : 'good');
         } finally {
             setBtnText(ui.task.btnCapture, '执行任务并存档');
             setBusy(false, 'task');
