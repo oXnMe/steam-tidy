@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 整理助手
 // @namespace    https://github.com/oXnMe
-// @version      1.1.1
+// @version      1.1.2
 // @description  Steam 原生风格整理工具箱：按发行商/开发商批量忽略；批量取消愿望单、游戏关注、鉴赏家/创作者关注并退出群组；支持 Givee / GamesForFarm 任务自动补做、愿望单归类、ASF Demo 挂时长与移出库、存档保护及到期清理
 // @author       oXnMe
 // @license      MIT
@@ -1272,6 +1272,38 @@
         return { redirect: href, actions: acts, meta: meta || null };
     }
 
+    function parseGiveeDrawStatus(html, now) {
+        const text = String(html || '');
+        const stamp = Number.isFinite(now) ? now : Date.now();
+        if (!text) return { status: 'error', drawAt: '' };
+
+        const deadline = text.match(/<time[^>]*\bdata-deadline=["'](\d+)["']/i);
+        if (deadline) return { status: 'active', drawAt: toLocalIso(Number(deadline[1]) * 1000) };
+
+        const dtTag = text.match(/<time[^>]*\bclass=["'][^"']*\bevent-deadline\b[^"']*["'][^>]*>/i);
+        if (dtTag) {
+            const dm = dtTag[0].match(/\bdatetime=["']([^"']+)["']/i);
+            const ts = dm ? Date.parse(dm[1]) : NaN;
+            if (Number.isFinite(ts)) return { status: 'active', drawAt: toLocalIso(ts) };
+        }
+
+        const countdown = text.match(/data-timeleft=["'](\d+)["']/i);
+        if (countdown) return { status: 'active', drawAt: toLocalIso(stamp + Number(countdown[1]) * 1000) };
+
+        const endedNote = text.match(/<p[^>]*\bevent-ended-note\b(?![^>]*\bhidden\b)[^>]*>([\s\S]*?)<\/p>/i);
+        if (endedNote) {
+            const noteText = endedNote[1].replace(/<[^>]+>/g, ' ').trim();
+            if (/挑选获奖者|随机挑选|picking|selecting|choosing/i.test(noteText)) {
+                return { status: 'picking', drawAt: '' };
+            }
+            return { status: 'ended', drawAt: toLocalIso(stamp) };
+        }
+        if (/<h2[^>]*\bevent-archive-label\b(?![^>]*\bhidden\b)/i.test(text)) {
+            return { status: 'ended', drawAt: toLocalIso(stamp) };
+        }
+        return { status: 'unknown', drawAt: '' };
+    }
+
     function parseTaskPage(html, url, now) {
         const site = taskSiteOf(url);
         if (!site || !html) return null;
@@ -1561,46 +1593,108 @@
     };
 
     const parseJoinForm = (html) => {
-        const m = html.match(/<form[^>]*id=["']join_group_form["'][^>]*>([\s\S]*?)<\/form>/i);
+        const m = html.match(/<form([^>]*\bid=["']join_group_form["'][^>]*)>([\s\S]*?)<\/form>/i);
         if (!m) return null;
-        const action = (html.slice(0, m.index).match(/<form[^>]*id=["']join_group_form["'][^>]*>/i) || [''])[0]
-            .match(/action=["']([^"']+)["']/i);
+        const action = m[1].match(/\baction=["']([^"']+)["']/i);
         const fields = {};
-        const re = /<input[^>]*>/gi;
+        const re = /<input\b[^>]*>/gi;
         let x;
-        while ((x = re.exec(m[1]))) {
-            const n = x[0].match(/name=["']([^"']+)["']/i);
-            const v = x[0].match(/value=["']([^"']*)["']/i);
+        while ((x = re.exec(m[2]))) {
+            const n = x[0].match(/\bname=["']([^"']+)["']/i);
+            const v = x[0].match(/\bvalue=["']([^"']*)["']/i);
             if (n) fields[n[1]] = v ? ht(v[1]) : '';
         }
-        return { action: action ? action[1] : '', fields: fields };
+        return { action: action ? ht(action[1]) : '', fields: fields };
     };
 
-    const requestJoinGroup = async (groupId, sid) => {
-        const base = /^\d{10,20}$/.test(groupId)
+    const isGroupPageMember = (html) => {
+        if (!html) return 'unknown';
+        if (/g_steamID\s*=\s*false/.test(html)) return 'anon';
+        const hasLeaveForm = /<form[^>]*\bid=["']leave_group_form["']/i.test(html);
+        const hasJoinForm = /<form[^>]*\bid=["']join_group_form["']/i.test(html);
+        const hasJoinBtn = /document\.forms\[['"]join_group_form['"]\]\.submit\s*\(/i.test(html);
+        const hasLeaveAction = /ConfirmLeaveGroup|document\.forms\[['"]leave_group_form['"]\]\.submit\s*\(/i.test(html);
+        if (hasLeaveForm && !hasJoinForm) return 'in';
+        if (hasJoinForm && !hasLeaveForm) return 'out';
+        if (hasLeaveForm && hasJoinForm) {
+            if (hasJoinBtn && !hasLeaveAction) return 'out';
+            if (!hasJoinBtn && (hasLeaveAction || hasLeaveForm)) return 'in';
+            return 'both';
+        }
+        if (hasLeaveAction) return 'in';
+        if (hasJoinBtn) return 'out';
+        return 'unknown';
+    };
+
+    const requestJoinGroup = async (groupId, myGroups) => {
+        const isGid = /^\d{10,20}$/.test(groupId);
+        const vanity = isGid ? '' : String(groupId || '').toLowerCase();
+        const base = isGid
             ? 'https://steamcommunity.com/gid/' + groupId + '/'
             : 'https://steamcommunity.com/groups/' + encodeURIComponent(groupId) + '/';
-        const html = await gmGet(base + '?_=' + Date.now(), 20000);
-        const form = html ? parseJoinForm(html) : null;
+        const page = await gmGetPage(base + '?_=' + Date.now(), 20000);
+        if (!page) return { ok: false, reason: 'Steam 社区连接失败/超时' };
+        if (page.status < 200 || page.status >= 400) return { ok: false, reason: describeStatus(page.status) };
+        if (/\/login(\/|\?|$)/i.test(page.finalUrl || '')) return { ok: false, reason: 'Steam 社区未登录' };
+        const html = page.html || '';
+        if (isGroupErrorPage(html)) return { ok: false, reason: '群组不存在或无法访问' };
+
+        const gid = isGid ? String(groupId) : (pickGroupId(html) || '');
+        const inGroupsSet = (gObj) => !!(gObj && gObj.set && (
+            (gid && gObj.set.has(gid))
+            || (vanity && gObj.set.has(vanity))
+            || gObj.set.has(String(groupId))
+        ));
+        if (inGroupsSet(myGroups)) return { ok: true, already: true };
+
+        const curState = isGroupPageMember(html);
+        if (curState === 'anon') return { ok: false, reason: 'Steam 社区未登录' };
+        if (curState === 'in') return { ok: true, already: true };
+
+        const form = parseJoinForm(html);
         const fields = form ? Object.assign({}, form.fields) : {};
-        const hasSid = ['sessionid', 'sessionID', 'sessionId'].some((k) => fields[k] != null);
-        if (!hasSid && sid) fields.sessionID = sid;
+        const hasSid = ['sessionid', 'sessionID', 'sessionId'].some((k) => fields[k]);
+        if (!hasSid) {
+            const commSid = (html.match(/g_sessionID\s*=\s*["']([^"']+)["']/) || [])[1] || '';
+            if (!commSid) return { ok: false, reason: '未获取到 Steam 社区会话（请确认已登录社区）' };
+            fields.sessionID = commSid;
+        }
         if (!fields.action) fields.action = 'join';
-        return new Promise((resolve) => {
+
+        const postUrl = /^https?:\/\//i.test(form && form.action)
+            ? form.action
+            : (page.finalUrl ? page.finalUrl.split('?')[0] : base);
+        const res = await new Promise((resolve) => {
             GM_xmlhttpRequest({
                 method: 'POST',
-                url: /^https?:\/\//i.test(form && form.action) ? form.action : base,
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                url: postUrl,
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                    Origin: 'https://steamcommunity.com',
+                    Referer: page.finalUrl || base
+                },
                 data: new URLSearchParams(fields).toString(),
                 anonymous: false,
                 timeout: 20000,
-                onload: (res) => resolve(res.status >= 200 && res.status < 400
-                    ? { ok: true }
-                    : { ok: false, reason: describeStatus(res.status) }),
+                onload: (r) => resolve({ ok: r.status >= 200 && r.status < 400, status: r.status, finalUrl: r.finalUrl || '', html: r.responseText || '' }),
                 onerror: () => resolve({ ok: false, reason: '网络/被拦截' }),
                 ontimeout: () => resolve({ ok: false, reason: '超时' })
             });
         });
+        if (!res.ok) return { ok: false, reason: res.reason || describeStatus(res.status) };
+        if (/\/login(\/|\?|$)/i.test(res.finalUrl || '')) return { ok: false, reason: 'Steam 社区未登录或会话失效' };
+
+        const afterState = isGroupPageMember(res.html);
+        if (afterState === 'in') return { ok: true };
+        if (afterState === 'anon') return { ok: false, reason: 'Steam 社区未登录或会话失效' };
+        if (afterState === 'out') return { ok: false, reason: '加群未生效（可能需邀请、受限或社区会话失效）' };
+
+        const fresh = await loadMyGroups(cleanState.mySteamId);
+        if (inGroupsSet(fresh)) return { ok: true };
+
+        const verify = await gmGetPage(postUrl + (postUrl.indexOf('?') >= 0 ? '&' : '?') + '_=' + Date.now(), 20000);
+        if (verify && verify.status === 200 && isGroupPageMember(verify.html) === 'in') return { ok: true };
+        return { ok: false, reason: '未能确认已加入群组（请检查社区登录状态）' };
     };
 
     // --- Steam 愿望单类别归类（/um/Wishlist/ 原生 protobuf 接口，免 Web API Key） ---
@@ -3391,6 +3485,13 @@
     color: #ffffff;
     border-color: rgba(102, 192, 244, 0.45);
 }
+#stk-refresh-draws {
+    border-color: rgba(102, 192, 244, 0.35);
+    background: rgba(102, 192, 244, 0.1);
+    color: var(--stk-blue);
+}
+#stk-refresh-draws:hover { background: rgba(102, 192, 244, 0.22); color: #fff; }
+#stk-refresh-draws:disabled { opacity: 0.45; cursor: not-allowed; }
 .spi-filter .n {
     margin-left: auto;
     color: var(--stk-text-dim);
@@ -4166,6 +4267,7 @@
                     <button type="button" class="on" data-act="task-filter" data-v="all" aria-pressed="true">全部</button>
                     <button type="button" data-act="task-filter" data-v="due" aria-pressed="false">可清理</button>
                     <button type="button" data-act="task-filter" data-v="wait" aria-pressed="false">等待中</button>
+                    <button type="button" class="stk-link-btn" id="stk-refresh-draws" data-act="task-refresh-draws" title="重新拉取全部 Givee 抽奖页并更新开奖到期时间（不执行任务动作）" hidden>刷新抽奖时间</button>
                     <span class="n" id="stk-task-sum"></span>
                 </div>
                 <div class="spi-recs" id="stk-task-recs"></div>
@@ -4353,6 +4455,7 @@
                 addHere: $('#stk-task-add-here', shadow),
                 clearIn: $('#stk-task-clear-in', shadow),
                 sum: $('#stk-task-sum', shadow),
+                refreshDraws: $('#stk-refresh-draws', shadow),
                 filter: $('#stk-task-filter', shadow),
                 toolsBd: $('#stk-tools-bd', shadow),
                 bar: $('#stk-task-bar', shadow),
@@ -5076,6 +5179,7 @@
         ui.clean.btnStop.hidden = !on || owner !== 'clean';
         ui.task.btnCapture.disabled = on;
         ui.task.btnClean.disabled = on;
+        if (ui.task.refreshDraws) ui.task.refreshDraws.disabled = on;
         ui.task.btnStop.hidden = !on || owner !== 'task';
         ui.panel.classList.toggle('spi-lock', on);
         ui.fab.classList.toggle('busy', on);
@@ -5298,6 +5402,8 @@
         if (act === 'task-capture') return taskCapture();
         if (act === 'task-clean') return taskClean();
         if (act === 'task-clean-one') return taskClean(t.getAttribute('data-url'));
+        if (act === 'task-refresh-draw') return taskRefreshDraw(t.getAttribute('data-url'));
+        if (act === 'task-refresh-draws') return taskRefreshDraw();
         if (act === 'task-stop') return taskStop();
         if (act === 'task-del') return taskDelete(t.getAttribute('data-url'));
         if (act === 'task-mark-done') return taskMarkDone(t.getAttribute('data-url'));
@@ -6927,6 +7033,8 @@
         }));
         const due = all.filter((x) => x.st.due).length;
         const wait = all.length - due;
+        const giveeGiveaways = all.filter((x) => x.rec.site === 'givee' && x.rec.kind === 'giveaway').length;
+        if (ui.task.refreshDraws) ui.task.refreshDraws.hidden = giveeGiveaways === 0;
 
         // 到期近的排前，待分析/待填时间沉底
         all.sort((a, b) => (a.at === null ? Infinity : a.at) - (b.at === null ? Infinity : b.at));
@@ -7040,6 +7148,16 @@
             const needsCompletedAt = rec.kind !== 'needsAnalysis'
                 && !(rec.site === 'givee' && rec.kind === 'giveaway')
                 && !Number.isFinite(Date.parse(rec.completedAt));
+            if (rec.site === 'givee' && rec.kind === 'giveaway') {
+                const refBtn = document.createElement('button');
+                refBtn.type = 'button';
+                refBtn.className = 'stk-asf-btn';
+                refBtn.textContent = '刷新时间';
+                refBtn.title = '重新检测 Givee 活动页开奖时间并更新（不执行任务动作）';
+                refBtn.setAttribute('data-act', 'task-refresh-draw');
+                refBtn.setAttribute('data-url', rec.taskUrl);
+                metaRow.appendChild(refBtn);
+            }
             if (needsCompletedAt) {
                 const doneBtn = document.createElement('button');
                 doneBtn.type = 'button';
@@ -7221,6 +7339,80 @@
         if (ui.task.undoBtn) ui.task.undoBtn.hidden = false;
     }
 
+    async function taskRefreshDraw(targetUrl) {
+        if (state.busy) return;
+        const db = readTaskDb();
+        const single = typeof targetUrl === 'string' && targetUrl.trim() ? targetUrl.trim() : '';
+        const list = db.records.filter((r) => r.site === 'givee' && r.kind === 'giveaway' && (!single || r.taskUrl === single));
+        if (!list.length) {
+            return taskMsg(single ? '未找到该 Givee 抽奖记录' : '没有可刷新的 Givee 抽奖记录', single ? 'bad' : '');
+        }
+
+        taskState.stop = false;
+        setBusy(true, 'task');
+        taskProgress(0, list.length);
+        let updated = 0;
+        let unchanged = 0;
+        let picking = 0;
+        let failed = 0;
+        let done = 0;
+        try {
+            for (let i = 0; i < list.length; i++) {
+                if (taskState.stop) break;
+                const rec = list[i];
+                const title = formatTaskTitle(rec.taskUrl, rec.site);
+                taskMsg('正在刷新开奖时间 ' + (i + 1) + '/' + list.length + ' · ' + title + '...', '');
+                const html = await fetchTaskHtml(rec.taskUrl);
+                const res = parseGiveeDrawStatus(html, Date.now());
+                done++;
+                if ((res.status === 'active' || res.status === 'ended') && res.drawAt) {
+                    const oldTs = Date.parse(rec.drawAt);
+                    const newTs = Date.parse(res.drawAt);
+                    const diffMs = (Number.isFinite(oldTs) && Number.isFinite(newTs)) ? Math.abs(oldTs - newTs) : Infinity;
+                    if (res.status === 'ended' && Number.isFinite(oldTs) && oldTs <= Date.now()) {
+                        unchanged++;
+                    } else if (diffMs >= 60000 || !rec.drawAt) {
+                        rec.drawAt = res.drawAt;
+                        updated++;
+                    } else {
+                        unchanged++;
+                    }
+                } else if (res.status === 'picking') {
+                    picking++;
+                } else {
+                    failed++;
+                }
+                taskProgress(i + 1, list.length);
+                if (i + 1 < list.length && !taskState.stop) await sleep(CFG.taskGap);
+            }
+            if (updated > 0) writeTaskDb(db);
+            renderTaskRecords();
+
+            if (single) {
+                const rec = list[0];
+                const title = formatTaskTitle(rec.taskUrl, rec.site);
+                if (updated) {
+                    const st = taskRecStatus(rec, Date.now());
+                    taskMsg('✔ 已更新开奖时间：' + title + ' → ' + formatShortTime(rec.drawAt) + '（' + st.text + '）', 'good');
+                } else if (unchanged) {
+                    taskMsg('开奖时间无变化：' + title + '（' + formatShortTime(rec.drawAt) + '）', '');
+                } else if (picking) {
+                    taskMsg(title + ' 正在挑选获奖者，暂未改动时间，请稍后再刷新', '');
+                } else {
+                    taskMsg('刷新失败：' + title + '（未能读取到开奖时间，原记录未改动）', 'bad');
+                }
+            } else {
+                const parts = ['更新 ' + updated + ' 条', '无变化 ' + unchanged + ' 条'];
+                if (picking) parts.push('开奖中 ' + picking + ' 条');
+                if (failed) parts.push('未读到/失败 ' + failed + ' 条');
+                taskMsg('刷新完成（共 ' + done + ' 条 Givee 抽奖）：' + parts.join('，'), failed ? 'bad' : (updated ? 'good' : ''));
+            }
+        } finally {
+            setBusy(false, 'task');
+            taskProgress(0, 0);
+        }
+    }
+
     function taskDelete(url) {
         if (state.busy || !url) return;
         const db = readTaskDb();
@@ -7311,25 +7503,27 @@
         const jobs = [];
         if (t.type === 'app') {
             (t.actions || []).forEach((a) => {
-                if ((a === 'wishlist' || a === 'follow') && p[a] === false) {
+                if ((a === 'wishlist' || a === 'follow') && p[a] !== true) {
                     jobs.push(cross
                         ? gmTaskAction(a === 'wishlist' ? 'addWishlist' : 'follow', t.id, sid)
                         : (a === 'wishlist' ? requestAddWishlist(t.id, sid) : requestFollowStore(t.id, sid)));
                 }
             });
-        } else if (t.type === 'curator' && p.curator === false) {
+        } else if (t.type === 'curator' && p.curator !== true) {
             jobs.push(cross ? gmTaskAction('followCurator', t.id, sid) : requestFollowCurator(t.id, sid));
-        } else if (t.type === 'creator' && p.creator === false) {
+        } else if (t.type === 'creator' && p.creator !== true) {
             const cid = (st && st.creatorIds && st.creatorIds[String(t.id)]) || await resolveCreatorClanId(t.id);
             if (!cid) return { calls: 0, failed: ['无法解析创作者主页 clanid：' + t.id] };
             jobs.push(cross ? gmTaskAction('followCurator', cid, sid) : requestFollowCurator(cid, sid));
-        } else if (t.type === 'group' && p.group === false) {
-            jobs.push(requestJoinGroup(t.id, sid));
+        } else if (t.type === 'group' && p.group !== true) {
+            jobs.push(requestJoinGroup(t.id, st && st.groups));
         }
-        if (!jobs.length) return { calls: 0, failed: [] };
+        if (!jobs.length) return { calls: 0, failed: [], already: false };
         const rs = await Promise.all(jobs);
         const failed = rs.filter((r) => !r.ok).map((r) => r.reason || '失败');
-        return { calls: rs.length, failed: failed };
+        const calls = rs.filter((r) => r.ok && !r.already).length;
+        const already = rs.length > 0 && rs.every((r) => r.ok && r.already);
+        return { calls: calls, failed: failed, already: already };
     }
 
     function resetTaskRes(title) {
@@ -7564,6 +7758,11 @@
                                 segs.push({ text: '✔ 已补做', color: C_OK });
                                 rowState = 'success';
                             } else {
+                                if (r.already && t.type === 'group' && !prevTargetMap.has(targetKey(t))) {
+                                    const usedElsewhere = db.records.some((x) => x.taskUrl !== url
+                                        && (x.targets || []).some((y) => targetKey(y) === targetKey(t)));
+                                    if (!usedElsewhere) t.origin = 'user';
+                                }
                                 segs.push({ text: t.origin === 'user' ? '🛡 原有已保护' : '○ 已完成', color: C_MUTE });
                             }
                         } else {
